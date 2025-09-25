@@ -1,0 +1,683 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/vite.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Hive Stats Dashboard</title>
+    <script src="https://cdn.jsdelivr.net/npm/dayjs@1/dayjs.min.js"></script>
+    <script src="https://unpkg.com/@hiveio/dhive@latest/dist/dhive.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  </head>
+
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+
+    <script>
+      const delay = (ms) => new Promise((res) => setTimeout(res, ms));
+      var client = new dhive.Client([
+        "https://api.hive.blog",
+        "https://api.deathwings.me",
+        "https://hive-api.arcange.eu",
+        "https://hived.emre.sh",
+        "https://api.openhive.network",
+        "https://rpc.ausbit.dev",
+        "https://rpc.mahdiyari.info",
+        "https://hive-api.3speak.tv",
+        "https://anyx.io",
+        "https://techcoderx.com",
+        "https://api.hive.blue",
+        "https://api.c0ff33a.uk",
+        "https://api.pharesim.me",
+        "https://hived.privex.io",
+        "https://hive.roelandp.nl",
+      ]);
+
+      async function evaluateJavaScript(jsCode) {
+        try {
+          const response = await eval(jsCode);
+          return response;
+        } catch (error) {
+          return { error: error.toString() };
+        }
+      }
+
+      function vestingToHive(dynamicProps, vesting) {
+        const hive =
+          (Number(dynamicProps.total_vesting_fund_hive.split(" ")[0]) *
+            Number(vesting.split(" ")[0])) /
+          Number(dynamicProps.total_vesting_shares.split(" ")[0]);
+        return hive;
+      }
+
+      async function loadOnlyHistory(account, start, limit, bitMask) {
+        const response = await client.database.getAccountHistory(
+          account,
+          start,
+          limit,
+          bitMask
+        );
+        return response;
+      }
+
+      function mapHistory(response, dynamicProps) {
+        let resultData = {};
+        for (i = 0; i < response.length; i++) {
+          const op = response[i][1];
+          const date = response[i][1].timestamp.split("T")[0];
+          let benefactor =
+            date in resultData
+              ? "benefactor" in resultData[date]
+                ? resultData[date]["benefactor"]
+                : []
+              : [];
+          let author =
+            date in resultData
+              ? "author" in resultData[date]
+                ? resultData[date]["author"]
+                : []
+              : [];
+          let curation =
+            date in resultData
+              ? "curation" in resultData[date]
+                ? resultData[date]["curation"]
+                : []
+              : [];
+          let produce =
+            date in resultData
+              ? "produce" in resultData[date]
+                ? resultData[date]["produce"]
+                : []
+              : [];
+          let interest =
+            date in resultData
+              ? "interest" in resultData[date]
+                ? resultData[date]["interest"]
+                : []
+              : [];
+          if (op.op[0] === "comment_benefactor_reward") {
+            const hive = vestingToHive(dynamicProps, op.op[1].vesting_payout);
+            benefactor.push({ ...op, hive: `${hive.toFixed(3)} Hive` });
+          } else if (op.op[0] === "producer_reward") {
+            const hive = vestingToHive(dynamicProps, op.op[1].vesting_shares);
+            produce.push({ ...op, hive: `${hive.toFixed(3)} Hive` });
+          } else if (op.op[0] === "author_reward") {
+            const hive = vestingToHive(dynamicProps, op.op[1].vesting_payout);
+            author.push({ ...op, hive: `${hive.toFixed(3)} Hive` });
+          } else if (op.op[0] === "interest") {
+            interest.push(op);
+          } else if (op.op[0] === "curation_reward") {
+            const hive = vestingToHive(dynamicProps, op.op[1].reward);
+            curation.push({ ...op, hive: `${hive.toFixed(3)} Hive` });
+          }
+          const newObj = {
+            produce: produce,
+            author: author,
+            curation: curation,
+            benefactor: benefactor,
+            interest: interest,
+          };
+          resultData[date] = newObj;
+        }
+        return resultData;
+      }
+
+      async function getHistory(username, days) {
+        const op = dhive.utils.operationOrders;
+        const operationsBitmask = dhive.utils.makeBitMaskFilter([
+          op.author_reward,
+          op.curation_reward,
+          op.comment_benefactor_reward,
+          op.producer_reward,
+          op.interest,
+        ]);
+        let start = -1;
+        let limit = 1000;
+        let data = await loadOnlyHistory(
+          username,
+          start,
+          limit,
+          operationsBitmask
+        );
+        if (data.length > 0) {
+          while (true) {
+            let timestamp = data[0][1].timestamp;
+            if (timestamp.toLowerCase().includes("z") === false) {
+              timestamp = `${timestamp}Z`;
+            }
+            const minusOneMonth = dayjs().subtract(days, "day");
+            const date = dayjs(timestamp);
+            if (date.isBefore(minusOneMonth)) {
+              break;
+            }
+            await delay(500);
+            let newData = await loadOnlyHistory(
+              username,
+              data[0][0],
+              limit,
+              operationsBitmask
+            );
+            data = [...newData, ...data];
+          }
+        }
+        const dynamicProps = await client.database.getDynamicGlobalProperties();
+        let result = mapHistory(data, dynamicProps);
+        let newMap = {};
+        const allKeys = Object.keys(result);
+        var hiveChartData = [];
+        var hbdChartdata = [];
+        allKeys.forEach((e) => {
+          const date = dayjs(e);
+          const minusOneMonth = dayjs().subtract(days, "day");
+          if (date.isBefore(minusOneMonth) === false) {
+            const authorArray = result[e].author;
+            let totalAuthorHive = 0.0;
+            let totalAuthorHBD = 0.0;
+            authorArray.forEach((c) => {
+              totalAuthorHive += parseFloat(c.hive.split(" ")[0]);
+              totalAuthorHBD += parseFloat(c.op[1].hbd_payout.split(" ")[0]);
+            });
+            const curationArray = result[e].curation;
+            let totalCurationHive = 0.0;
+            let totalCurationHBD = 0.0;
+            curationArray.forEach((c) => {
+              totalCurationHive += parseFloat(c.hive.split(" ")[0]);
+            });
+            const produceArray = result[e].produce;
+            let totalProduceHive = 0.0;
+            produceArray.forEach((c) => {
+              totalProduceHive += parseFloat(c.hive.split(" ")[0]);
+            });
+            const benefactorArray = result[e].benefactor;
+            let totalBenefactorHive = 0.0;
+            let totalBenefactorHBD = 0.0;
+            benefactorArray.forEach((c) => {
+              totalBenefactorHive += parseFloat(c.hive.split(" ")[0]);
+              totalBenefactorHBD += parseFloat(
+                c.op[1].hbd_payout.split(" ")[0]
+              );
+            });
+            const interestArray = result[e].interest;
+            let totalInterestHBD = 0.0;
+            interestArray.forEach((c) => {
+              totalInterestHBD += parseFloat(c.op[1].interest.split(" ")[0]);
+            });
+            newMap[e] = {
+              total: {
+                authorHive: `${totalAuthorHive.toFixed(3)} Hive`,
+                authorHbd: `${totalAuthorHBD.toFixed(3)} HBD`,
+                curationHive: `${totalCurationHive.toFixed(3)} Hive`,
+                curationHbd: `${totalCurationHBD.toFixed(3)} HBD`,
+                produceHive: `${totalProduceHive.toFixed(3)} Hive`,
+                benefactorHive: `${totalBenefactorHive.toFixed(3)} Hive`,
+                benefactorHBD: `${totalBenefactorHBD.toFixed(3)} HBD`,
+                interestHBD: `${totalInterestHBD.toFixed(3)} HBD`,
+              },
+              values: { ...result[e] },
+            };
+            hiveChartData.push(
+              totalAuthorHive +
+                totalCurationHive +
+                totalProduceHive +
+                totalBenefactorHive
+            );
+            hbdChartdata.push(
+              totalAuthorHBD +
+                totalInterestHBD +
+                totalBenefactorHBD +
+                totalCurationHBD
+            );
+          }
+        });
+        return JSON.stringify(newMap);
+      }
+
+      async function parsePostingJsonMetadata(username) {
+        try {
+          if (!username || typeof username !== "string") {
+            return JSON.stringify({});
+          }
+
+          const accounts = await client.database.getAccounts([username]);
+
+          if (!accounts || accounts.length === 0) {
+            return JSON.stringify({});
+          }
+
+          const account = accounts[0];
+
+          if (!account.posting_json_metadata) {
+            return JSON.stringify({});
+          }
+
+          try {
+            const parsedMetadata = JSON.parse(account.posting_json_metadata);
+
+            if (!parsedMetadata || typeof parsedMetadata !== "object") {
+              return JSON.stringify({});
+            }
+
+            if (parsedMetadata.profile) {
+              return JSON.stringify(parsedMetadata);
+            }
+
+            if (parsedMetadata.open_genie) {
+              return JSON.stringify({
+                profile: parsedMetadata.open_genie,
+              });
+            }
+
+            return JSON.stringify({
+              profile: {
+                about: "",
+                location: "",
+                website: "",
+                ...parsedMetadata,
+              },
+            });
+          } catch (parseError) {
+            return JSON.stringify({});
+          }
+        } catch (e) {
+          return JSON.stringify({});
+        }
+      }
+
+      async function getResourceCreditsPercentage(username) {
+        try {
+          const [manabar] = await client.rc.findRCAccounts([username]);
+          const currentMana = parseFloat(manabar.rc_manabar.current_mana);
+          const maxRC = parseFloat(manabar.max_rc);
+          if (maxRC === 0) {
+            return 0;
+          }
+          const rcPercentage = (currentMana / maxRC) * 100;
+          return JSON.stringify(rcPercentage);
+        } catch (error) {
+          console.error("Error fetching RC:", error);
+        }
+      }
+
+      async function getVoteValue(username, voteWeight) {
+        try {
+          const [account] = await client.database.getAccounts([username]);
+
+          const globalProps =
+            await client.database.getDynamicGlobalProperties();
+          const rewardFund = await client.call(
+            "condenser_api",
+            "get_reward_fund",
+            ["post"]
+          );
+          const marketData = await client.call(
+            "market_history_api",
+            "get_ticker",
+            {}
+          );
+
+          const vests = parseFloat(account.vesting_shares.split(" ")[0]);
+          const delegatedVests = parseFloat(
+            account.delegated_vesting_shares.split(" ")[0]
+          );
+          const receivedVests = parseFloat(
+            account.received_vesting_shares.split(" ")[0]
+          );
+
+          const totalVests = vests + receivedVests - delegatedVests;
+          const totalHiveVests = parseFloat(
+            globalProps.total_vesting_fund_hive.split(" ")[0]
+          );
+          const totalHiveShares = parseFloat(
+            globalProps.total_vesting_shares.split(" ")[0]
+          );
+
+          const hp = (totalVests * totalHiveVests) / totalHiveShares;
+          const votePower = account.voting_power / 10000;
+
+          const rewardBalance = parseFloat(
+            rewardFund.reward_balance.split(" ")[0]
+          );
+          const recentClaims = parseFloat(rewardFund.recent_claims);
+
+          const hivePrice = parseFloat(marketData.latest);
+
+          const rshares = hp * 1000000 * votePower * voteWeight;
+
+          const voteValueHive = (rshares / recentClaims) * rewardBalance;
+          const voteValueUSD = voteValueHive * hivePrice;
+
+          return JSON.stringify({ voteValueHive, voteValueUSD });
+        } catch (error) {
+          console.error("Error calculating vote value:", error);
+        }
+      }
+
+      async function getWalletDataDetail(username) {
+        try {
+          const accounts = await client.database.getAccounts([username]);
+          if (!accounts || accounts.length === 0) {
+            throw new Error("Account not found");
+          }
+          return JSON.stringify(accounts[0]);
+        } catch (error) {
+          console.error("Error:", error);
+          return JSON.stringify({ error: error.message });
+        }
+      }
+
+      async function convertVestingSharesToHiveData(vestingShares) {
+        try {
+          const props = await client.database.getDynamicGlobalProperties();
+          const vestingSharesFloat = parseFloat(vestingShares.split(" ")[0]);
+          const totalVestingShares = parseFloat(
+            props.total_vesting_shares.split(" ")[0]
+          );
+          const totalVestingFundHive = parseFloat(
+            props.total_vesting_fund_hive.split(" ")[0]
+          );
+          const hiveValue = (
+            (vestingSharesFloat * totalVestingFundHive) /
+            totalVestingShares
+          ).toFixed(3);
+          return hiveValue;
+        } catch (error) {
+          console.error("Error:", error);
+          return "0";
+        }
+      }
+
+      async function convertHivetoUSDData(hiveAmount) {
+        try {
+          const feedHistory = await client.database.call(
+            "get_feed_history",
+            []
+          );
+          const currentMedian = feedHistory.current_median_history;
+          const baseAmount = parseFloat(currentMedian.base.split(" ")[0]);
+          const hiveAmountFloat = parseFloat(hiveAmount);
+          const usdValue = (baseAmount * hiveAmountFloat).toFixed(2);
+          return usdValue;
+        } catch (error) {
+          console.error("Error:", error);
+          return "0";
+        }
+      }
+
+      async function getVotingPowerData(username) {
+        const downVotingPower = (account) => {
+          const HIVE_VOTING_MANA_REGENERATION_SECONDS = 5 * 60 * 60 * 24;
+          const totalShares =
+            parseFloat(account.vesting_shares) +
+            parseFloat(account.received_vesting_shares) -
+            parseFloat(account.delegated_vesting_shares) -
+            parseFloat(account.vesting_withdraw_rate);
+          const elapsed =
+            Math.floor(Date.now() / 1000) -
+            account.downvote_manabar.last_update_time;
+          const maxMana = (totalShares * 1000000) / 4;
+
+          let currentMana =
+            parseFloat(account.downvote_manabar.current_mana.toString()) +
+            (elapsed * maxMana) / HIVE_VOTING_MANA_REGENERATION_SECONDS;
+
+          if (currentMana > maxMana) {
+            currentMana = maxMana;
+          }
+          const currentManaPerc = (currentMana * 100) / maxMana;
+          if (isNaN(currentManaPerc)) {
+            return 0;
+          }
+          if (currentManaPerc > 100) {
+            return 100;
+          }
+          return currentManaPerc;
+        };
+
+        try {
+          const accounts = await client.database.getAccounts([username]);
+          if (accounts.length === 0)
+            return JSON.stringify({ error: "Account not found!" });
+          const account = accounts[0];
+          const calc = client.rc.calculateVPMana(account);
+          const dv = downVotingPower(account);
+          var upvotepower = (calc.percentage / 100).toFixed(2);
+          var downvote = dv.toFixed(2);
+          return JSON.stringify({ upvotepower, downvote });
+        } catch (error) {
+          console.error("Error fetching voting power:", error);
+          return JSON.stringify({ error: error.message });
+        }
+      }
+
+      async function getFollowingsData(username) {
+        try {
+          let followings = [];
+          let hasMore = true;
+          let lastFollowing = "";
+
+          while (hasMore) {
+            const result = await client.call("condenser_api", "get_following", [
+              username,
+              lastFollowing,
+              "blog",
+              1000,
+            ]);
+            followings = [...followings, ...result];
+
+            if (result.length < 1000) {
+              hasMore = false;
+            } else {
+              lastFollowing = result[result.length - 1].following;
+            }
+          }
+
+          const data = {
+            followings: followings,
+            count: followings.length,
+          };
+          return JSON.stringify(data);
+        } catch (error) {
+          console.error("Error fetching followings:", error);
+          return JSON.stringify({ error: error.message });
+        }
+      }
+
+      async function getFollowersData(username) {
+        try {
+          let followers = [];
+          let hasMore = true;
+          let lastFollower = "";
+
+          while (hasMore) {
+            const result = await client.call("condenser_api", "get_followers", [
+              username,
+              lastFollower,
+              "blog",
+              1000,
+            ]);
+            followers = [...followers, ...result];
+
+            if (result.length < 1000) {
+              hasMore = false;
+            } else {
+              lastFollower = result[result.length - 1].follower;
+            }
+          }
+
+          const data = {
+            followers: followers,
+            count: followers.length,
+          };
+          return JSON.stringify(data);
+        } catch (error) {
+          console.error("Error fetching followers:", error);
+          return JSON.stringify({ error: error.message });
+        }
+      }
+
+      async function getWitnessVotesData(username) {
+        try {
+          const accounts = await client.database.getAccounts([username]);
+          if (accounts && accounts.length > 0) {
+            const data = {
+              witness_votes: accounts[0].witness_votes || [],
+              witnesses_voted_for: accounts[0].witnesses_voted_for || 0,
+            };
+            return JSON.stringify(data);
+          }
+          return JSON.stringify({ witness_votes: [], witnesses_voted_for: 0 });
+        } catch (error) {
+          console.error("Error fetching witness votes:", error);
+          return JSON.stringify({ witness_votes: [], witnesses_voted_for: 0 });
+        }
+      }
+
+      async function getPendingAuthorRewardData(username) {
+        async function fetchAllPosts(account, sort) {
+          let allEntries = [];
+          let lastPermlink = null;
+          const sevenDaysAgo = new Date();
+          sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
+          while (true) {
+            let params = { account, sort };
+            if (lastPermlink) {
+              params.start_author = account;
+              params.start_permlink = lastPermlink;
+            }
+            const result = await client.hivemind.getAccountPosts(params);
+            if (!result.length) break;
+            allEntries = allEntries.concat(result);
+            lastPermlink = result[result.length - 1].permlink;
+            const lastPostDate = new Date(result[result.length - 1].created);
+            if (lastPostDate < sevenDaysAgo) break;
+          }
+          return allEntries;
+        }
+
+        async function getPendingRewardsForUser(author) {
+          try {
+            let totalAuthorRewards = 0;
+            let pendingComments = [];
+            let pendingPosts = [];
+            const posts = await fetchAllPosts(author, "posts");
+            const comments = await fetchAllPosts(author, "comments");
+            for (const entry of posts) {
+              if (!entry || entry.id === 0) continue;
+              const pendingAuthorReward = parseFloat(
+                entry.pending_payout_value.split(" ")[0]
+              );
+              pendingPosts.push({
+                link: "@" + entry.author + "/" + entry.permlink,
+                payDate: entry.payout_at,
+                created: entry.created,
+                amount: entry.pending_payout_value,
+              });
+              totalAuthorRewards += pendingAuthorReward;
+            }
+            for (const entry of comments) {
+              if (!entry || entry.id === 0) continue;
+              const pendingAuthorReward = parseFloat(
+                entry.pending_payout_value.split(" ")[0]
+              );
+              pendingComments.push({
+                link: "@" + entry.author + "/" + entry.permlink,
+                payDate: entry.payout_at,
+                created: entry.created,
+                amount: entry.pending_payout_value,
+              });
+              totalAuthorRewards += pendingAuthorReward;
+            }
+            return JSON.stringify({
+              posts: pendingPosts,
+              comments: pendingComments,
+              total: totalAuthorRewards,
+            });
+          } catch (error) {
+            console.error("Error fetching rewards:", error);
+            return JSON.stringify({ posts: [], comments: [], total: 0 });
+          }
+        }
+        return await getPendingRewardsForUser(username);
+      }
+
+      async function getPendingCurationRewardData(username) {
+        function wait(ms) {
+          return new Promise((resolve) => setTimeout(resolve, ms));
+        }
+
+        async function getPostNetSharesAndPendingPayout(author, permlink) {
+          try {
+            const post = await client.database.call("get_content", [
+              author,
+              permlink,
+            ]);
+            return {
+              payout: post.pending_payout_value,
+              netShare: post.net_rshares,
+              payDate: post.cashout_time,
+              created: post.created,
+            };
+          } catch (error) {
+            console.error("Error fetching post:", error);
+          }
+        }
+
+        async function getPendingCurationRewards(accountName, start, limit) {
+          try {
+            const op = dhive.utils.operationOrders;
+            const oBM = dhive.utils.makeBitMaskFilter([
+              op.effective_comment_vote,
+            ]);
+            let voteHistory = await client.database.getAccountHistory(
+              accountName,
+              start,
+              limit,
+              oBM
+            );
+            let totalCurationRewards = 0;
+            let pendingCuration = [];
+            const sevenDaysAgo = new Date();
+            sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
+            voteHistory = voteHistory.filter(
+              (e) => new Date(e[1].timestamp) > sevenDaysAgo
+            );
+            for (const vote of voteHistory) {
+              const voteData = vote[1].op[1];
+              if (voteData.author !== accountName) {
+                const payoutDetails = await getPostNetSharesAndPendingPayout(
+                  voteData.author,
+                  voteData.permlink
+                );
+                const date = new Date(payoutDetails.created);
+                if (date < sevenDaysAgo) continue;
+                const pendingCurationReward =
+                  (voteData.rshares *
+                    parseFloat(payoutDetails.payout.split(" ")[0])) /
+                  payoutDetails.netShare;
+                totalCurationRewards += pendingCurationReward;
+                pendingCuration.push({
+                  link: "@" + voteData.author + "/" + voteData.permlink,
+                  payDate: payoutDetails.payDate,
+                  created: payoutDetails.created,
+                  amount: pendingCurationReward.toFixed(3) + " HBD",
+                });
+                await wait(100);
+              }
+            }
+            return JSON.stringify({
+              curation: pendingCuration,
+              total: totalCurationRewards,
+            });
+          } catch (error) {
+            console.error("Error fetching rewards:", error);
+            return JSON.stringify({ curation: [], total: 0 });
+          }
+        }
+
+        return await getPendingCurationRewards(username, -1, 50);
+      }
+    </script>
+    <canvas id="barChart" width="400" height="200"></canvas>
+  </body>
+</html>
